@@ -375,18 +375,45 @@ def build_density_grid(
         after applying the same density activation used by the renderer.
     """
     # ======= INSERT YOUR CODE BELOW =======
-    # TODO(student): build a regular xyz grid, query the trained model density,
+    # build a regular xyz grid, query the trained model density,
     # and return nonnegative sigma values reshaped as (R, R, R).
-    #
-    # Suggested steps:
-    #   1. Use torch.linspace(bounds[0], bounds[1], resolution, device=device).
-    #   2. Use torch.meshgrid(..., indexing="ij") so grid axes are x, y, z.
-    #   3. Flatten points to (R**3, 3), query in chunks, and concatenate.
-    #   4. Encode positions with positional_encoding(..., cfg["num_freqs_xyz"]).
-    #   5. Use any fixed normalized viewing direction for the RGB branch.
-    #   6. Read raw[..., 3], apply the same nonnegative density activation as
-    #      the renderer, and reshape to (R, R, R).
-    return torch.zeros((resolution, resolution, resolution), device=device)
+    
+    # following both the handout recipe + suggested steps here.
+    # 1. Require R ≥ 2 and a positive chunk size. Create coordinates on device using the model parameter 
+    # dtype (or float32 if the model has no parameters).
+    assert resolution >= 2 and chunk_size > 0
+    try:
+        dtype = next(model.parameters()).dtype
+    except StopIteration:
+        dtype = torch.float32
+    coords = torch.linspace(bounds[0], bounds[1], resolution, device=device, dtype=dtype)
+
+    # 2. Stack the ij-indexed coordinate grids on the last axis and flatten to [R**3,3]; do not permute axes afterward.
+    x, y, z = torch.meshgrid(coords, coords, coords, indexing="ij")
+    points = torch.stack([x, y, z], dim=-1).reshape(-1, 3)
+
+    # 3. Save model.training, switch to evaluation mode, and query under torch.no_grad().
+    training_rec = model.training
+    model.eval()
+    density_chunks = []
+    try:
+        with torch.no_grad():
+            for start in range(0, points.shape[0], chunk_size):
+    # 4. For each chunk, encode positions using cfg["num_freqs_xyz"]. Expand one fixed unit direction, 
+    # such as [0, 0, −1], and encode it using cfg["num_freqs_dir"].
+                chunk = points[start:start + chunk_size]
+                encoded_pos = positional_encoding(chunk, int(cfg["num_freqs_xyz"]))
+                dirs = torch.tensor([0.0, 0.0, -1.0], device=device, dtype=dtype)
+                dirs = dirs.expand(chunk.shape[0], 3)
+                encoded_dir = positional_encoding(dirs, int(cfg["num_freqs_dir"]))
+    # 5. Collect relu(raw[...,3]), concatenate chunks in their original order, reshape to [R,R,R], and restore the model's prior mode.
+                raw = model(encoded_pos, encoded_dir)
+                density_chunks.append(torch.relu(raw[..., 3]))
+    finally: # safety just to make sure it returns to normal state
+        model.train(training_rec)
+    res = torch.cat(density_chunks, dim=0)
+    res = res.reshape(resolution, resolution, resolution)
+    return res
     # ======= DO NOT MODIFY CODE OUTSIDE THIS BLOCK =======
 
 
