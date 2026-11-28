@@ -35,23 +35,26 @@ def get_rays(height: int, width: int, focal: float, c2w: torch.Tensor) -> tuple[
         of each pixel ray. Directions should not be normalized by this function.
     """
     # ======= INSERT YOUR CODE BELOW =======
-    # TODO(student): implement pinhole ray generation.
-    #
-    # 1. Build i, j pixel grids with torch.meshgrid(..., indexing="xy").
-    # 2. Form camera-space directions:
-    #      [(i - width * 0.5) / focal,
-    #       -(j - height * 0.5) / focal,
-    #       -1]
-    # 3. Rotate directions by c2w[:3, :3].
-    # 4. Broadcast c2w[:3, 3] to all pixels for ray origins.
-    #
-    # Do not normalize directions here. The renderer uses ||rays_d|| when
-    # converting density to opacity.
     device = c2w.device
     dtype = c2w.dtype
-    return torch.zeros((height, width, 3), device=device, dtype=dtype), torch.zeros(
-        (height, width, 3), device=device, dtype=dtype
-    )
+    # 1. Build i, j pixel grids with torch.meshgrid(..., indexing="xy").
+    i,j = torch.meshgrid(torch.arange(width,device=device,dtype=dtype),torch.arange(height,device=device,dtype=dtype),indexing="xy")
+    # 2. Form camera-space directions:
+        #  [(i - width * 0.5) / focal,
+        #   -(j - height * 0.5) / focal,
+        #   -1]
+    d_cam = torch.stack([(i - width * 0.5) / focal,
+                         -(j - height * 0.5) / focal,
+                         torch.full_like(i, -1)],dim=-1)
+    # 3. Rotate directions by c2w[:3, :3].
+    R = c2w[:3, :3]
+    d = torch.matmul(d_cam,R.T) #change order due to current format of d_cam matrix
+    # 4. Broadcast c2w[:3, 3] to all pixels for ray origins.
+    o = c2w[:3, 3]
+    o = o.broadcast_to((height,width,3))
+    # Do not normalize directions here. The renderer uses ||rays_d|| when
+    # converting density to opacity.
+    return (o,d)
     # ======= DO NOT MODIFY CODE OUTSIDE THIS BLOCK =======
 
 
@@ -132,13 +135,28 @@ def positional_encoding(
         ``cos(freq * x)`` along the final dimension only.
     """
     # ======= INSERT YOUR CODE BELOW =======
-    # TODO(student): concatenate [x, sin(freq*x), cos(freq*x), ...].
-    #
-    # For log_sampling=True, use frequencies 1, 2, 4, ..., 2**(num_freqs-1).
-    # For log_sampling=False, use torch.linspace(1, 2**(num_freqs-1), ...).
+    # concatenate [x, sin(freq*x), cos(freq*x), ...].
+    # output_dim = encoded_dim(x.shape[-1], num_freqs, include_input)
+    device = x.device
+    dtype = x.dtype
+    freq = None
+    if log_sampling:
+        # For log_sampling=True, use frequencies 1, 2, 4, ..., 2**(num_freqs-1).
+        exponents = torch.arange(num_freqs, device=device, dtype=dtype)
+        freq = 2.0 ** exponents
+    else:
+        # For log_sampling=False, use torch.linspace(1, 2**(num_freqs-1), ...).
+        freq = torch.linspace(1, 2**(num_freqs-1),steps=num_freqs,device=device,dtype=dtype)
     # Preserve every leading dimension and concatenate only on the final axis.
-    output_dim = encoded_dim(x.shape[-1], num_freqs, include_input)
-    return torch.zeros((*x.shape[:-1], output_dim), device=x.device, dtype=x.dtype)
+    res = []
+    # If ``True``, include the original ``x`` values as the first ``D`` output channels.
+    if include_input:
+        res.append(x)
+    for f in freq:
+        res.append(torch.sin(f * x))
+        res.append(torch.cos(f * x))
+    
+    return torch.cat(res, dim=-1)
     # ======= DO NOT MODIFY CODE OUTSIDE THIS BLOCK =======
 
 
