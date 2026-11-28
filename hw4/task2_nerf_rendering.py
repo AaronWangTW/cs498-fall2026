@@ -96,13 +96,25 @@ class TinyNeRF(nn.Module):
             applied later in ``raw_to_outputs``.
         """
         # ======= INSERT YOUR CODE BELOW =======
-        # TODO(student): apply ReLU point MLP, skip connection, and output heads.
-        # Predict sigma before view conditioning. If use_viewdirs is true,
-        # combine a learned point feature with encoded viewdirs for RGB.
-        # Runnable placeholder: preserve the public shape and a gradient path
-        # so later scripts fail visibly on quality rather than dimensions.
-        zero = self.sigma_head.weight.sum() * 0.0
-        return x.new_zeros((*x.shape[:-1], 4)) + zero
+        orig_x = x
+        # apply ReLU point MLP, skip connection, and output heads.
+        # layers 0-2 (before skip layers)
+        for i in range(self.skip_layer):
+            x = torch.relu(self.pts_layers[i](x))
+        # "concatenate the original 51-D position encoding before point layer 3" 
+        x = torch.cat([x, orig_x], dim=-1)
+        # rest of point layers
+        for i in range(self.skip_layer, self.num_layers):
+            x = torch.relu(self.pts_layers[i](x))
+        # Predict sigma before view conditioning. 
+        sigma = self.sigma_head(x)
+        # If use_viewdirs is true, combine a learned point feature with encoded viewdirs for RGB.
+        if self.use_viewdirs:
+            x = self.feature_head(x)
+            x = torch.cat([x,viewdirs],dim=-1)
+            x = torch.relu(self.view_layer(x))
+        color = self.rgb_head(x)
+        return torch.cat([color,sigma],dim=-1)
         # ======= DO NOT MODIFY CODE OUTSIDE THIS BLOCK =======
 
 
@@ -140,15 +152,31 @@ def sample_along_rays(
         Both tensors should use the same dtype and device as ``rays_o``.
     """
     # ======= INSERT YOUR CODE BELOW =======
-    # TODO(student): produce z_vals shape (N, S) and points shape (N, S, 3).
+    # produce z_vals shape (N, S) and points shape (N, S, 3).
     # With perturb=False, samples are uniformly spaced from near to far,
     # inclusive. With perturb=True, jitter one sample inside each stratified
     # interval without leaving [near, far].
     num_rays = rays_o.shape[0]
+    # following recipe from handout
+    # Create one torch.linspace of shape [S] on the ray device and dtype, then broadcast it to [N,S].
     z_vals = torch.linspace(near, far, num_samples, device=rays_o.device, dtype=rays_o.dtype).expand(
         num_rays, num_samples
     )
+    # If perturbing, build lower and upper arrays from the adjacent midpoints and draw a [N,S] random tensor
+    if perturb:
+        # build midpoint first based on handout
+        m_s = 0.5 * (z_vals[:, 1:] + z_vals[:, :-1])
+        # build lower and upper arrays
+        lower = torch.cat([z_vals[:, :1], m_s], dim=-1)
+        upper = torch.cat([m_s, z_vals[:, -1:]], dim=-1)
+        # draw [N,S] random tensor
+        t = torch.rand_like(z_vals) 
+        # recalculate perturbed z vals
+        z_vals = lower + (upper - lower) * t
+    # Form points with two singleton dimensions: rays_o[:,None,:]+rays_d[:,None,:]*z_vals[...,None].
     pts = rays_o[:, None, :] + rays_d[:, None, :] * z_vals[..., None]
+    # Check that both outputs stay on the input device/dtype and that every perturbed value remains within [znear, zfar]
+    # already checked via code construction I think
     return pts, z_vals
     # ======= DO NOT MODIFY CODE OUTSIDE THIS BLOCK =======
 
@@ -193,17 +221,39 @@ def raw_to_outputs(
         at each sample before compositing.
     """
     # ======= INSERT YOUR CODE BELOW =======
-    # TODO(student): implement front-to-back alpha compositing.
-    # RGB uses sigmoid(raw[..., :3]); density uses a nonnegative activation.
-    # Return rgb, depth, acc, weights, and sample_rgb with the shapes described
-    # in the handout. Do not normalize weights to sum to one. Avoid a Python
-    # loop over samples; torch.cumprod can form the exclusive prefix product.
+    # implement front-to-back alpha compositing.
+    # following recipe from handout
+
+    # 1. Split raw[...,:3] from raw[...,3] and apply the two activations before any reduction
+    # RGB uses sigmoid(raw[..., :3]);
     sample_rgb = torch.sigmoid(raw[..., :3])
-    weights = torch.zeros_like(z_vals)
-    rgb_map = sample_rgb.mean(dim=1)
-    depth_map = torch.zeros(raw.shape[0], device=raw.device, dtype=raw.dtype)
-    acc_map = torch.zeros(raw.shape[0], device=raw.device, dtype=raw.dtype)
-    return {"rgb": rgb_map, "depth": depth_map, "acc": acc_map, "weights": weights, "sample_rgb": sample_rgb}
+    # density uses a nonnegative activation.
+    sample_sigma = torch.relu(raw[...,3])
+
+    # 2. Subtract adjacent depths, append a 10^10 final gap, and multiply every ray's gaps by its direction norm
+    delta = z_vals[:, 1:] - z_vals[:, :-1]
+    final_gap = torch.full_like(z_vals[:, :1], 1e10)
+    delta = torch.cat([delta, final_gap], dim=-1)
+    delta = delta * torch.linalg.norm(rays_d, dim=-1, keepdim=True)
+
+    # 3. Compute α. For T, prepend a column of ones before torch.cumprod, then remove the extra final column. 
+    # This shift creates the required exclusive product. Avoid a Python loop over samples; torch.cumprod can form the exclusive prefix product.
+    alpha = torch.ones_like(sample_sigma) - torch.exp(-sample_sigma*delta)
+    temp = torch.cat([torch.ones_like(alpha[:, :1]),1.0 - alpha + 1e-10], dim=-1)
+    T = torch.cumprod(temp,dim=-1)[:,:-1]
+
+    # 4. Form w = T α and reduce only across the sample dimension. Do not normalize weights to sum to one. 
+    w = T * alpha
+    C = torch.sum(w.unsqueeze(-1) * sample_rgb, dim=1)
+    D = torch.sum(w* z_vals, dim=1)
+    A = torch.sum(w, dim=1)
+    
+    # 5. If the background is white, add the remaining transparency 1−An to each RGB channel, not to depth or opacity.
+    if white_background:
+        C = C + (1.0 - A).unsqueeze(-1)
+
+    # Return rgb, depth, acc, weights, and sample_rgb with the shapes described in the handout. 
+    return {"rgb": C, "depth": D, "acc": A, "weights": w, "sample_rgb": sample_rgb}
     # ======= DO NOT MODIFY CODE OUTSIDE THIS BLOCK =======
 
 
