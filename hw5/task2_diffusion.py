@@ -147,8 +147,22 @@ class DDIMScheduler:
             (DDIM ``eta=0``); the final step returns predicted ``x_0``.
         """
         # ======= INSERT YOUR CODE BELOW =======
-        # TODO(student): implement the deterministic DDIM eta=0 update.
-        return sample
+        # following handout + given instructions here
+        # Convert a scalar tensor timestep with item()
+        t = int(timestep.item()) if isinstance(timestep,torch.Tensor) else timestep
+        #  and obtain s using the provided _previous_timestep
+        s = self._previous_timestep(t)
+        a_s = self.final_alpha_cumprod if s < 0 else self.alphas_cumprod[s]
+        a_t = self.alphas_cumprod[t]
+        # recover clean estimate
+        x_0 = (sample - torch.sqrt(1-a_t)*model_output) / torch.sqrt(a_t)
+        # clamp it to [−1.5, 1.5]
+        x_0 = torch.clamp(x_0,-1.5,1.5)
+        # At the final reverse step (s < 0), return xˆ0.
+        if s < 0:
+            return x_0
+        x_s = torch.sqrt(a_s)*x_0 + torch.sqrt(1-a_s)*model_output
+        return x_s
         # ======= DO NOT MODIFY CODE OUTSIDE THIS BLOCK =======
 
 
@@ -230,9 +244,20 @@ class FiLMResidualBlock(nn.Module):
             projected residual. Expand scale and bias over the time axis.
         """
         # ======= INSERT YOUR CODE BELOW =======
-        # TODO(student): implement FiLM modulation followed by the residual sum.
-        return self.residual(features)
+        # following handout
+        # First apply block1
+        h = self.block1(features)
+        # apply cond_encoder and split its final dimension into one scale and one bias per output channel.
+        gamma,beta=self.cond_encoder(condition).chunk(2,dim=-1)
+        # Expand both across the time axis (using casting)
+        gamma = gamma.unsqueeze(-1)
+        beta = beta.unsqueeze(-1)
+        # calculate
+        h_p = h*(1+gamma) + beta
+        h2 = self.block2(h_p)
+        return h2 + self.residual(features)
         # ======= DO NOT MODIFY CODE OUTSIDE THIS BLOCK =======
+        
 
 
 class ConditionalUnet1D(nn.Module):
