@@ -86,9 +86,17 @@ def create_sequence_indices(
     for episode_id, episode_end in enumerate(episode_ends):
         if selected[episode_id]:
             length = int(episode_end - episode_start)
-            for offset in range(max(1, length - horizon + 1)):
-                end = min(episode_start + offset + horizon, int(episode_end))
-                indices.append(SequenceIndex(episode_start + offset, end, 0, end - episode_start - offset))
+            # starter code is actually very helpful and I pretty much just need to modify the inner loop
+            # (I think?), following equations on handout here
+            for offset in range(-pad_before,length - horizon + pad_after + 1):
+                # local interval/displacement
+                local_start = max(offset,0)
+                local_end = min(offset + horizon,length)
+                sample_start = max(-offset,0)
+                sample_end = sample_start + local_end - local_start
+                buffer_start = episode_start + local_start
+                buffer_end = episode_start + local_end
+                indices.append(SequenceIndex(sample_start=sample_start,sample_end=sample_end,buffer_start=buffer_start,buffer_end=buffer_end))
         episode_start = int(episode_end)
     return indices
     # ======= DO NOT MODIFY CODE OUTSIDE THIS BLOCK =======
@@ -206,7 +214,18 @@ class LinearNormalizer:
         self.stats = {}
         for key, value in data.items():
             width = int(value.shape[-1])
-            self.stats[key] = {"center": torch.zeros(width), "scale": torch.ones(width)}
+            # so that I only need to use torch funcs instead of handling two cases
+            input = torch.as_tensor(value, dtype=torch.float32)
+            # flatten
+            input = input.reshape((-1,width))
+            # calculate the values
+            x_max = torch.max(input,dim=0).values
+            x_min = torch.min(input,dim=0).values
+            c = (x_max+x_min)/2
+            s = (x_max-x_min)/2
+            # replace according to requirement
+            s = torch.where(s < self.eps, torch.ones_like(s), s)
+            self.stats[key] = {"center": c, "scale": s}
         # ======= DO NOT MODIFY CODE OUTSIDE THIS BLOCK =======
 
     @staticmethod
