@@ -114,8 +114,25 @@ class DiffusionPolicy(nn.Module):
             and ask the model to predict the sampled noise.
         """
         # ======= INSERT YOUR CODE BELOW =======
-        # TODO(student): implement normalized forward noising and epsilon loss.
-        return sum((parameter.square().sum() for parameter in self.parameters())) * 0.0
+        # following steps from handout:
+        # normalize observations and actions; 
+        normed = self.normalizer.normalize(batch)
+        obs = normed["obs"]
+        action = normed["action"]
+        B = obs.shape[0]
+        # flatten exactly the first T_o (n_obs_steps) observations into (B, T_oO); 
+        flat_obs = obs[:,:self.n_obs_steps,:].reshape(B,-1)
+        # draw standard-normal action noise with the same shape/device/dtype as the normalized actions; 
+        noise = torch.randn_like(action)
+        # draw one integer timestep in [0, K) per batch item; 
+        K = self.noise_scheduler.num_train_timesteps # I think this should be right? Check again TODO
+        timesteps = torch.randint(low=0,high=K,size=(B,),device=obs.device)
+        # call the provided q_sample;
+        noisy_actions = self.noise_scheduler.q_sample(action,timesteps,noise)
+        # predict epsilon from the noisy action, timesteps, and flattened condition; 
+        prediction = self.model(noisy_actions,timesteps,flat_obs)
+        # and return scalar mean squared error against the same sampled noise. 
+        return F.mse_loss(prediction,noise)
         # ======= DO NOT MODIFY CODE OUTSIDE THIS BLOCK =======
 
     @torch.no_grad()
@@ -140,16 +157,28 @@ class DiffusionPolicy(nn.Module):
             executable chunk.
         """
         # ======= INSERT YOUR CODE BELOW =======
-        # TODO(student): implement iterative reverse diffusion and action slicing.
-        action_pred = torch.zeros(
-            (obs.shape[0], self.horizon, self.action_dim),
-            device=obs.device,
-            dtype=obs.dtype,
-        )
-        start = self.n_obs_steps - 1
+        # following handout instructions
+        B = obs.shape[0]
+        # Switch the module to evaluation mode
+        self.model.eval()
+        # normalize and flatten the same observation prefix
+        norm_obs = self.normalizer.normalize_field("obs",obs)
+        flat_obs = norm_obs[:,:self.n_obs_steps,:].reshape(B,-1)
+        # create Gaussian action noise with shape (B, T, A) on the observation device and dtype. 
+        action_pred = torch.randn((B,self.horizon,self.action_dim),device=obs.device,dtype=obs.dtype)
+        # Call set_timesteps for the configured number of inference steps. The required configuration uses 50 deterministic steps. 
+        self.noise_scheduler.set_timesteps(self.num_inference_steps,device=obs.device) # found that it is actually given
+        # then for every listed timestep predict epsilon and pass it with the current trajectory to DDIMScheduler.step. 
+        for t in self.noise_scheduler.timesteps:
+            epsilon = self.model(action_pred,t,flat_obs)
+            action_pred = self.noise_scheduler.step(epsilon,t,action_pred)
+        # Unnormalize exactly once after the loop. 
+        action_pred = self.normalizer.unnormalize_field("action",action_pred)
+        # Return both the full trajectory and the executable slice beginning at To − 1 and containing Ta actions.
+        start = self.n_obs_steps-1
         return {
-            "action": action_pred[:, start : start + self.n_action_steps],
-            "action_pred": action_pred,
+            "action_pred":action_pred,
+            "action":action_pred[:,start:start+self.n_action_steps,:]
         }
         # ======= DO NOT MODIFY CODE OUTSIDE THIS BLOCK =======
 
