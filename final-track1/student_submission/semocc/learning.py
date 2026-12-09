@@ -30,7 +30,7 @@ def completion_loss(
     output_mask,
     *,
     class_weights=None,
-    occupancy_loss_weight=0.5,
+    occupancy_loss_weight=0.25,
     observed_consistency_weight=0.1,
 ):
     """Return (differentiable scalar, detached semantic/occupancy/observed values).
