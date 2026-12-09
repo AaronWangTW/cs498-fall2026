@@ -8,7 +8,6 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-
 def project_voxel_centers(
     points, intrinsics, t_world_camera, t_world_anchor, image_height, image_width
 ):
@@ -19,13 +18,52 @@ def project_voxel_centers(
     Poses map camera to world. Intrinsics refer to the original image size.
     """
     # BEGIN YOUR CODE: project_voxel_centers
-    b, v = t_world_camera.shape[:2]
+    b, num_views = t_world_camera.shape[:2]
     n = len(points)
-    return (
-        points.new_zeros((b * v, n, 1, 2)),
-        torch.zeros((b, v, n), dtype=torch.bool, device=points.device),
-        points.new_zeros((b, v, n)),
+    dtype = points.dtype
+    device = points.device
+    # local points to homogenenous
+    p_h = torch.cat([points, torch.ones((n, 1), device=device, dtype=dtype)],dim=1)
+    # first calculate p_v according to equation
+    D = torch.diag(torch.tensor([1,-1,1,1],device=device,dtype=dtype))
+    # [:, None] to add dim to world anchor to broadcast to each cam transform
+    transform = torch.linalg.inv(t_world_camera) @ t_world_anchor[:, None] @ D 
+    # transform each point, and then permute for correct output format
+    p_v = (transform @ p_h.T).transpose(-1, -2) 
+    # extract each dim
+    px = p_v[..., 0]
+    py = p_v[..., 1]
+    pz = p_v[..., 2]
+    # extract camera intrinsics
+    fx = intrinsics[:, 0, 0]
+    fy = intrinsics[:, 1, 1]
+    cx = intrinsics[:, 0, 2]
+    cy = intrinsics[:, 1, 2]
+    # broadcast to match point dimensions (view and num points) (actually more like enable broadcasting, bad wording but anyways, as long as I get it XD)
+    fx = fx[:, None, None]
+    fy = fy[:, None, None]
+    cx = cx[:, None, None]
+    cy = cy[:, None, None]
+    # calculate projection, following equation
+    # avoid division by 0 "Clamp the denominator for numerical safety without marking behind-camera points valid."
+    safe_pz = pz.clamp(min=1e-6)
+    u = fx * px / safe_pz + cx
+    v = fy * py / safe_pz + cy
+    # get valid mask "A valid point has pz > 0.05 and lies inside the original image bounds."
+    valid = (
+        (pz > 0.05) # pz > 0.05
+        & (u >= 0) # image bound
+        & (u < image_width)
+        & (v >= 0)
+        & (v < image_height)
     )
+    # get normalized coordinates for grid_sample(...,align_corners=False)
+    gx = 2 * (u + 0.5) / image_width - 1
+    gy = 2 * (v + 0.5) / image_height - 1
+    grid = torch.stack([gx, gy], dim=-1)
+    grid = grid.reshape(b * num_views, n, 1, 2) # grid [B*3,N,1,2], num_views=3
+
+    return grid, valid, pz 
     # END YOUR CODE
 
 
@@ -36,7 +74,13 @@ def factorized_logits(raw):
     The returned free logit is zero; softmax over all ten logits is normalized.
     """
     # BEGIN YOUR CODE: factorized_logits
-    return raw * 0
+    o_logits = raw[:,0:1]
+    s_logits = raw[:,1:]
+    # following equation
+    class_logits = o_logits + torch.log_softmax(s_logits,dim=1)
+    # l_0 = 0
+    free_logits = torch.zeros_like(o_logits)
+    return torch.concat([free_logits,class_logits],dim=1) # concat to channel
     # END YOUR CODE
 
 
