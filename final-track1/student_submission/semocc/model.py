@@ -273,7 +273,25 @@ class SpatialUNet3d(nn.Module):
         by four, so use skip.shape[-3:] rather than a fixed scale factor.
         """
         # BEGIN YOUR CODE: SpatialUNet3d.forward
-        return values[:, :1].expand(-1, self.head.out_channels, -1, -1, -1) * 0
+        # apply stem, encoder1, down1, encoder2, down2, and bottleneck
+        h1 = self.encoder1(self.stem(values))
+        h2 = self.encoder2(self.down1(h1))
+        h3 = self.bottleneck(self.down2(h2))
+        # Interpolate to each matching skip resolution
+        # Use trilinear interpolation with align_corners=False; 
+        # interpolate to the skip's exact shape because the vertical dimension is not divisible by four.
+        # The height 14 is not divisible by four, so use skip.shape[-3:] rather than a fixed scale factor.
+        h4 = F.interpolate(h3,size=h2.shape[-3:],mode="trilinear",align_corners=False)
+        # concatenate along channels
+        h5 = torch.cat([h4,h2],dim=1)
+        # apply decoder2 
+        h6 = self.decoder2(h5)
+        # then decoder1 (repeat required steps)
+        h7 = F.interpolate(h6, size=h1.shape[-3:], mode="trilinear", align_corners=False)
+        h8 = torch.cat([h7, h1], dim=1)
+        h9 = self.decoder1(h8)
+        # finish with head. 
+        return self.head(h9)
         # END YOUR CODE
 
 
@@ -356,19 +374,58 @@ class TriViewLiftFuseUNet(nn.Module):
         Return [B,3*(C+3)+3,Z,Y,X], i.e. 84 channels for C=24.
         """
         # BEGIN YOUR CODE: TriViewLiftFuseUNet._project_and_sample
-        return image_features.sum() * 0 + image_features.new_zeros(
-            (
-                len(image_features),
-                self.view_fusion[0].in_channels,
-                *self.volume.shape_zyx,
-            )
+        # Project centers
+        grid, valid, pz = project_voxel_centers(
+            self.local_centers, #accessible cuz self.register_buffer assigns it
+            intrinsics,
+            t_world_camera,
+            t_world_anchor,
+            image_height,
+            image_width
         )
+        # bilinearly sample with align_corners=False
+        B,V,C,H,W = image_features.shape
+        feature = image_features.reshape(B*V,C,H,W) # reshape so all views are sampled
+        sample = F.grid_sample(feature,grid,mode="bilinear",align_corners=False)
+        # reshape sample from [B*V, C, N, 1] to [B, V, C, N]
+        sample = sample.squeeze(-1).reshape(B, V, C, -1)
+        # mask invalid projections
+        sample = sample * valid[:, :, None, :].to(sample.dtype) # None for broadcasting again
+        if depth_m is not None:
+            # append depth-valid/residual/surface cues per view
+            depth = depth_m.reshape(B * V, 1, image_height, image_width) # same reason as feature reshape
+            depth_sample = F.grid_sample(depth,grid,mode="bilinear",align_corners=False)
+            depth_sample = depth_sample.squeeze(-1).reshape(B, V, -1) # similar to feature sample reshape
+            # calculate depth validity
+            depth_valid = valid & torch.isfinite(depth_sample) & (depth_sample > 0)
+            # calculate residual as equation " signed depth residual (d−pz)/0.5 clipped to [−1, 1]"
+            residual = torch.clamp((depth_sample-pz)/0.5,min=-1,max=1)
+            # calculate surface cues "surface likelihood exp(−|d−pz|/0.175)"
+            surface = torch.exp(-torch.abs(depth_sample-pz)/0.175)
+            # Invalid depth has zero residual and likelihood.
+            residual = torch.where(depth_valid, residual, torch.zeros_like(residual))
+            surface = torch.where(depth_valid, surface, torch.zeros_like(surface))
+        else:
+            # With RGB only, retain the projection-valid indicator and use zero residual/likelihood.
+            depth_valid = valid
+            residual = torch.zeros_like(pz)
+            surface = torch.zeros_like(pz)
+        # combine the cues
+        depth_cues = torch.stack([depth_valid.to(sample.dtype), residual, surface],dim=2) #dim=2 to stack at channel lvl
+        # combine with feature samples
+        combined_features = torch.cat([sample, depth_cues], dim=2) # append at channel lvl
+        # Concatenate views in left/front/right order, reshape to the local volume
+        combined_features = combined_features.reshape(B, -1, *self.volume.shape_zyx)
+        # append the three provided normalized local-coordinate channels
+        coordinates = self.coordinate_channels.unsqueeze(0).expand(B, -1, -1, -1, -1) # broadcast to each batch, originally [3,Z,Y,X]
+        final = torch.cat([combined_features, coordinates], dim=1)
+        return final
         # END YOUR CODE
 
     def fuse_views(self, lifted):
         """Apply the learned ordered-view fusion module to [B,84,Z,Y,X]."""
         # BEGIN YOUR CODE: TriViewLiftFuseUNet.fuse_views
-        return lifted[:, : self.view_fusion[0].out_channels] * 0
+        return self.view_fusion(lifted)
         # END YOUR CODE
 
     def forward(
